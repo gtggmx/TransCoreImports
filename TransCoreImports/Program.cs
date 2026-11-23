@@ -173,6 +173,19 @@ internal static class Program
             WriteRows: Write6192Rows,
             ChunkDays: 3660),
 
+        // Straight passthrough of [ICD].[IPrl].[uspr_ufm_TransactionActivitySummaryReport]: the
+        // procedure takes ONE date (@inDate) and returns ~16 summary rows (AMENDED statuses + UFM
+        // LOADED), so it is called once per day (ChunkDays 1; ~90 s per call) and every row gets a
+        // leading ReportDate column to tell the days apart. The procedure lives in the ICD database,
+        // so the name is fully qualified (the connection's default database is CPC).
+        ["TransActivitySummary"] = new ImportTypeConfig(
+            ProcedureName: "[ICD].[IPrl].[uspr_ufm_TransactionActivitySummaryReport]",
+            HeaderRow: "ReportDate,DisplayArea,StatusType,TransponderCount,TransponderIndicated,TransponderActual," +
+                       "PlateCount,PlateIndicated,PlateActual,TotalCount,TotalIndicated,TotalActual",
+            Fetch: FetchTransactionActivityRowsAsync,
+            WriteRows: WriteTransactionActivityRows,
+            ChunkDays: 1),
+
         // Raw SQL (5680 "ByTransmitDate" query, hourly-bucket version): ETCX records successfully
         // transmitted in the requested Eastern-time window, ETC revenue/count per plaza, transaction
         // date and transmit date (both converted to Eastern). The result set is written exactly as
@@ -1325,173 +1338,107 @@ internal static class Program
 
     private sealed record ViolationCategoryRow(string? RoadWay, string Category, string SecondaryCodes, long Count, double Amount);
 
-    // Straight from 6192_20261008.sql. @STDATE/@ENDDATE replace the script's DECLAREs
-    // (@ENDDATE is exclusive, as in the script). Temp tables are dropped up front so the
-    // batch is safe to run again on the same connection.
+    // 6192_20261119_Daniel.sql (previous version saved as 6192_Pre_20261119_0320PM.sql). One CTE query:
+    // violation transactions, TRIP amendment mapping, TRIP.tblBatchDetail (IsPending), TRIP.tblReadiness
+    // (IsCutROIQueried), CCSS.tblTransactionReadinessUFM (IsReady); a transaction can count in several
+    // categories. @STDATE/@ENDDATE replace the script's DECLAREs (@ENDDATE exclusive, as in the script).
     private const string ViolationCategorySql = """
         SET NOCOUNT ON;
 
-        IF OBJECT_ID(N'tempdb..#TMP_PRE', N'U') IS NOT NULL DROP TABLE #TMP_PRE;
-        IF OBJECT_ID(N'tempdb..#TMP_PACK', N'U') IS NOT NULL DROP TABLE #TMP_PACK;
-        IF OBJECT_ID(N'tempdb..#TMP_GANTRY_CONV', N'U') IS NOT NULL DROP TABLE #TMP_GANTRY_CONV;
-
-        CREATE TABLE #TMP_PACK
-        (
-            id bigint not null identity(1,1)
-            ,RoadWay varchar(50) null
-            ,Category varchar(512) null
-            ,TripSecondaryCode_Joined varchar(512) null
-            ,TotalCount bigint null
-            ,TotalAmount float null
-        );
-
-        CREATE TABLE #TMP_GANTRY_CONV
-        (
-            id int not null identity(1,1)
-            ,RoadWay varchar(50) not null
-            ,OrgID varchar(50) not null
-        );
-
-        INSERT INTO #TMP_GANTRY_CONV (RoadWay, OrgID) VALUES
-        ('SR112',50),('836-17',55),('836-57',60),('836-97',65),('SR874',80),('SR878',75),('SR924',70);
-
-        SELECT
-            cttu.[TransID]
-            ,cttu.[OrgID]
-            ,tgv.RoadWay
-            ,[TollType]
-            ,[TransDate]
-            ,[LaneNumber]
-            ,[Fare]
-            ,[FullToll]
-            ,[ChargeToll]
-            ,[CollectedToll]
-            ,[AVCClass]
-            ,[AxlesExpected]
-            ,[AxlesCounted]
-            ,[TagStatusID]
-            ,[AgencyVehicleClass]
-            ,[RateTableID]
-            ,[SendToICD]
-            ,amd.AmendmentType
-            ,amd.AmendmentTRIPMappingID
-            ,atm.TRIPSource
-            ,atm.TRIPSourceRule
-            ,atm.TRIPPrimaryCode
-            ,atm.TRIPSecondaryCode
-            ,uai.UFMAmendmentTypeID
-            ,uat.AmendmentType UAT_AmendmentType
-        INTO #TMP_PRE
-        FROM [ICD].[dbo].[tblCoopTagTollUsage] (nolock) cttu
-        LEFT OUTER JOIN [ICD].[dbo].[tblAmendments] (nolock) amd
-            ON cttu.TransID = amd.TransID
-            and Source = 'TRIPAmendmentService'
-        LEFT OUTER JOIN [ICD].[dbo].[tblAmendmentTRIPMapping] (nolock) atm
-            ON amd.AmendmentTRIPMappingID = atm.ID
-        LEFT OUTER JOIN
-        (
-            SELECT uai1.*
-            FROM [ICD].[dbo].[tblUFMAmendmentInfo] (nolock) uai1
-            INNER JOIN
-            (
-                SELECT UFMID, MAX(uai2.SettlementPostingTime) spt
-                FROM [ICD].[dbo].[tblUFMAmendmentInfo] (nolock) uai2
-                GROUP BY UFMID
-            ) uai3
-            ON uai1.UFMID = uai3.UFMID and uai1.SettlementPostingTime = uai3.spt
-        ) uai
-            ON cttu.TransID = uai.UFMID
-        LEFT OUTER JOIN [ICD].[dbo].[tblUFMAmendmentType] (nolock) uat
-            ON uai.AccountTypeID = uat.AmendmentTypeID
-        LEFT OUTER JOIN #TMP_GANTRY_CONV tgv
-            ON cttu.OrgID = tgv.OrgID
-        WHERE TransDate >= @STDATE
-          AND TransDate < @ENDDATE
-          AND [TransType] = 'VIOL';
-
-        INSERT INTO #TMP_PACK (RoadWay, Category, TripSecondaryCode_Joined, TotalCount, TotalAmount)
-        SELECT RoadWay, TRIPPrimaryCode, STRING_AGG(TRIPSecondaryCode,','), SUM(CountX) TotalCount, Sum(AmountX) TotalAmount
-        FROM
-        (
-            SELECT RoadWay
-                ,'CLOSED - EIP disposition code 6, reason code 0100' TRIPPrimaryCode
-                ,TRIPSecondaryCode
-                ,Count(TransID) CountX
-                ,Sum(FullToll) AmountX
-            FROM #TMP_PRE
-            WHERE TRIPSource ='MIRREJ' AND
-                  TRIPSourceRule = 'REVIEW_CODE_OFF' AND
-                  TRIPPrimaryCode = 'Recurrent Plate-Visibility'
-            GROUP BY RoadWay, TRIPSecondaryCode
-        ) a
-        GROUP By RoadWay, TRIPPrimaryCode;
-
-        INSERT INTO #TMP_PACK (RoadWay, Category, TripSecondaryCode_Joined, TotalCount, TotalAmount)
-        SELECT RoadWay, TRIPPrimaryCode, STRING_AGG(TRIPSecondaryCode,','), SUM(CountX) TotalCount, Sum(AmountX) TotalAmount
-        FROM
-        (
-            SELECT RoadWay
-                ,'CLOSED - EIP disposition code 6, reason code 0300' TRIPPrimaryCode
-                ,TRIPSecondaryCode
-                ,Count(TransID) CountX
-                ,Sum(FullToll) AmountX
-            FROM #TMP_PRE
-            WHERE TRIPSource ='MIRREJ' AND
-                  TRIPSourceRule = 'REVIEW_CODE_OFF' AND
-                  TRIPPrimaryCode = 'Camera Imaging Problem'
-            GROUP BY RoadWay, TRIPPrimaryCode, TRIPSecondaryCode
-        ) b
-        GROUP BY RoadWay, TRIPPrimaryCode;
-
-        INSERT INTO #TMP_PACK (RoadWay, Category, TripSecondaryCode_Joined, TotalCount, TotalAmount)
-        SELECT RoadWay, TRIPPrimaryCode, STRING_AGG(TRIPSecondaryCode,','), SUM(CountX) TotalCount, Sum(AmountX) TotalAmount
-        FROM
-        (
-            SELECT RoadWay
-                ,'WF - UFM Pending' TRIPPrimaryCode
-                ,TRIPSecondaryCode
-                ,Count(TransID) CountX
-                ,Sum(FullToll) AmountX
-            FROM #TMP_PRE
-            WHERE (TRIPSource ='MIRIDENT' AND TRIPSourceRule = 'REVIEW_IMPROVED') OR
-                  (TRIPSource ='AIPIDENT' AND TRIPSourceRule = 'REVIEW')
-            GROUP BY RoadWay, TRIPPrimaryCode, TRIPSecondaryCode
-        ) c
-        GROUP BY RoadWay, TRIPPrimaryCode;
-
-        INSERT INTO #TMP_PACK (RoadWay, Category, TripSecondaryCode_Joined, TotalCount, TotalAmount)
-        SELECT RoadWay, 'WF - UH video transaction created', '', Count(TransID), Sum(FullToll) AmountX
-        FROM #TMP_PRE
-        WHERE IsNULL(TRIPSource,'-') ='-' AND IsNULL(TRIPSourceRule,'-') = '-'
-        GROUP BY RoadWay;
-
-        INSERT INTO #TMP_PACK (RoadWay, Category, TripSecondaryCode_Joined, TotalCount, TotalAmount)
-        SELECT RoadWay, 'CLOSED - EIP disposition code 7, black list', '', Count(TransID), Sum(FullToll) AmountX
-        FROM #TMP_PRE
-        WHERE TRIPSource ='LPNLISTREJ' AND TRIPSourceRule ='LPNBLKLIST'
-        GROUP BY RoadWay;
-
-        INSERT INTO #TMP_PACK (RoadWay, Category, TripSecondaryCode_Joined, TotalCount, TotalAmount)
-        SELECT RoadWay, 'CLOSED - EIP disposition code 6, reason code 0500', '', Count(TransID), Sum(FullToll) AmountX
-        FROM #TMP_PRE
-        WHERE TRIPSource ='MIRREJ' AND
-              TRIPSourceRule ='REVIEW_CODE_OFF' AND
-              TRIPPrimaryCode ='Other' AND
-              TRIPSecondaryCode ='Emergency Vehicle'
-        GROUP BY RoadWay;
-
-        INSERT INTO #TMP_PACK (RoadWay, Category, TripSecondaryCode_Joined, TotalCount, TotalAmount)
-        SELECT RoadWay, 'CLOSED - EIP disposition code 6, no answer', '', Count(TransID), Sum(FullToll) AmountX
-        FROM #TMP_PRE
-        WHERE TRIPSource ='MIRREJ' AND
-              TRIPSourceRule ='REVIEW_CODE_OFF' AND
-              TRIPPrimaryCode ='Other' AND
-              TRIPSecondaryCode ='Other'
-        GROUP BY RoadWay;
-
-        SELECT RoadWay, Category, TripSecondaryCode_Joined, TotalCount, TotalAmount
-        FROM #TMP_PACK
-        ORDER BY RoadWay, Category, TripSecondaryCode_Joined;
+        WITH pre AS (                                   -- only the columns actually used
+            SELECT g.RoadWay,
+                   cttu.FullToll,
+                   amd.AmendmentTRIPMappingID,
+                   amd.TransID AS AmendTransID,                                 -- tells us an amendment row matched
+                   atm.TRIPSource, atm.TRIPSourceRule,
+                   atm.TRIPPrimaryCode, atm.TRIPSecondaryCode,
+                   bd.IsPending,
+                   rd.TransID AS ReadinessTransID,                              -- tells us a readiness row exists
+                   rd.IsCutROIQueried,
+                   ru.IsReady
+            FROM ICD.dbo.tblCoopTagTollUsage cttu WITH (NOLOCK)
+            LEFT JOIN ICD.dbo.tblAmendments amd WITH (NOLOCK)
+                   ON amd.TransID = cttu.TransID
+                  AND amd.Source  = 'TRIPAmendmentService'
+            LEFT JOIN ICD.dbo.tblAmendmentTRIPMapping atm WITH (NOLOCK)
+                   ON atm.ID = amd.AmendmentTRIPMappingID
+            LEFT JOIN ICD.TRIP.tblBatchDetail bd WITH (NOLOCK)
+                   ON bd.TransID = cttu.TransID
+            LEFT JOIN ICD.TRIP.tblReadiness rd WITH (NOLOCK)
+                   ON rd.TransID = cttu.TransID
+            LEFT JOIN ICD.CCSS.tblTransactionReadinessUFM ru WITH (NOLOCK)
+                   ON ru.UFMID = cttu.TransID                                      -- this table's key is UFMID (= TransID)
+            LEFT JOIN (VALUES (50,'SR112'),(55,'836-17'),(60,'836-57'),(65,'836-97'),
+                              (80,'SR874'),(75,'SR878'),(70,'SR924')) g(OrgID, RoadWay)
+                   ON g.OrgID = cttu.OrgID
+            WHERE cttu.TransDate >= @STDATE
+              AND cttu.TransDate <  @ENDDATE
+              AND cttu.TransType = 'VIOL'
+        ),
+        cat AS (                                        -- one row per (transaction, matching category); a row may match several
+            SELECT p.RoadWay, p.FullToll, p.TRIPSecondaryCode, c.Category, c.HasSec
+            FROM pre p
+            CROSS APPLY (VALUES
+                -- 1
+                (CASE WHEN p.TRIPSource = 'MIRREJ' AND p.TRIPSourceRule = 'REVIEW_CODE_OFF'
+                           AND p.TRIPPrimaryCode = 'Recurrent Plate-Visibility'
+                      THEN 'CLOSED - EIP disposition code 6, reason code 0100' END, 1),
+                -- 2
+                (CASE WHEN p.TRIPSource = 'MIRREJ' AND p.TRIPSourceRule = 'REVIEW_CODE_OFF'
+                           AND p.TRIPPrimaryCode = 'Camera Imaging Problem'
+                      THEN 'CLOSED - EIP disposition code 6, reason code 0300' END, 1),
+                -- 3: UFM ready flag from ICD.CCSS.tblTransactionReadinessUFM (replaces the MIRIDENT/AIPIDENT rule)
+                (CASE WHEN p.IsReady = 1
+                      THEN 'WF - UFM Pending' END, 1),
+                -- 4
+                (CASE WHEN ISNULL(p.TRIPSource,'-') = '-' AND ISNULL(p.TRIPSourceRule,'-') = '-'
+                      THEN 'WF - UH video transaction created' END, 0),
+                -- 5
+                (CASE WHEN p.TRIPSource = 'LPNLISTREJ' AND p.TRIPSourceRule = 'LPNBLKLIST'
+                      THEN 'CLOSED - EIP disposition code 7, black list' END, 0),
+                -- 6
+                (CASE WHEN p.TRIPSource = 'MIRREJ' AND p.TRIPSourceRule = 'REVIEW_CODE_OFF'
+                           AND p.TRIPPrimaryCode = 'Other' AND p.TRIPSecondaryCode = 'Emergency Vehicle'
+                      THEN 'CLOSED - EIP disposition code 6, reason code 0500' END, 0),
+                -- 7
+                (CASE WHEN p.TRIPSource = 'MIRREJ' AND p.TRIPSourceRule = 'REVIEW_CODE_OFF'
+                           AND p.TRIPPrimaryCode = 'Other' AND p.TRIPSecondaryCode = 'Other'
+                      THEN 'CLOSED - EIP disposition code 6, no answer' END, 0),
+                -- 8
+                (CASE WHEN p.AmendmentTRIPMappingID IN (2,3,4,22,23)
+                      THEN 'WF - EIP disposition code 4, answer' END, 0),
+                -- 9: transactions flagged IsPending in ICD.TRIP.tblBatchDetail
+                (CASE WHEN p.IsPending = 1
+                      THEN 'WF - Sent for image review' END, 0),
+                -- 10: has a tblReadiness row and IsCutROIQueried is NULL
+                (CASE WHEN p.ReadinessTransID IS NOT NULL AND p.IsCutROIQueried IS NULL
+                      THEN 'WF - UF video Transaction correlated with images' END, 0),
+                -- 11: simple count of transactions that have a matching TRIPAmendmentService amendment
+                (CASE WHEN p.AmendTransID IS NOT NULL
+                      THEN 'MATCH Count' END, 0)
+            ) c(Category, HasSec)
+            WHERE c.Category IS NOT NULL
+        ),
+        per_code AS (                                   -- secondary code kept only where the original listed it
+            SELECT RoadWay, Category, HasSec,
+                   CASE WHEN HasSec = 1 THEN TRIPSecondaryCode END AS Sec,
+                   COUNT_BIG(*)  AS Cnt,
+                   SUM(FullToll) AS Amt
+            FROM cat
+            GROUP BY RoadWay, Category, HasSec,
+                     CASE WHEN HasSec = 1 THEN TRIPSecondaryCode END
+        )
+        SELECT RoadWay,
+               Category,
+               CASE WHEN HasSec = 1
+                    THEN STRING_AGG(Sec, ',') WITHIN GROUP (ORDER BY Sec)
+                    ELSE '' END          AS TripSecondaryCode_Joined,
+               SUM(Cnt)                  AS TotalCount,          -- bigint (COUNT_BIG)
+               CAST(SUM(Amt) AS float)   AS TotalAmount
+        FROM per_code
+        GROUP BY RoadWay, Category, HasSec
+        ORDER BY RoadWay, Category, TripSecondaryCode_Joined
+        OPTION (RECOMPILE);
         """;
 
     private static async Task<object> FetchViolationCategoryRowsAsync(
@@ -1503,8 +1450,7 @@ internal static class Program
     {
         await using var command = connection.CreateCommand();
         command.CommandText = ViolationCategorySql;
-        // The script scans the whole UFM amendment table and takes minutes even for one
-        // day, so it gets a much longer timeout than the 10-minute default.
+        // Long timeout (2 hours) as a safety margin: a big date range goes to SQL in one call.
         command.CommandTimeout = Math.Max(settings.CommandTimeoutSeconds, 7200);
 
         command.Parameters.Add(new SqlParameter("@STDATE", System.Data.SqlDbType.Date) { Value = chunkStart.Date });
@@ -1546,6 +1492,86 @@ internal static class Program
                 row.SecondaryCodes,
                 row.Count,
                 FormatCurrency((decimal)Math.Round(row.Amount, 2))
+            ];
+
+            WriteCsvLine(writer, fields);
+        }
+
+        return rows.Count;
+    }
+
+    // ---- TransActivitySummary: [ICD].[IPrl].[uspr_ufm_TransactionActivitySummaryReport] ----
+
+    private sealed record TransactionActivityRow(
+        DateTime ReportDate, string DisplayArea, string StatusType,
+        int TransponderCount, decimal TransponderIndicated, decimal TransponderActual,
+        int PlateCount, decimal PlateIndicated, decimal PlateActual,
+        int TotalCount, decimal TotalIndicated, decimal TotalActual);
+
+    private static async Task<object> FetchTransactionActivityRowsAsync(
+        SqlConnection connection,
+        SqlSettings settings,
+        string procedureName,
+        DateTime chunkStart,
+        DateTime chunkEnd)
+    {
+        // ChunkDays is 1, so chunkStart is the report date.
+        await using var command = connection.CreateCommand();
+        command.CommandType = System.Data.CommandType.StoredProcedure;
+        command.CommandText = procedureName;
+        command.CommandTimeout = Math.Max(settings.CommandTimeoutSeconds, 1800);
+
+        command.Parameters.Add(new SqlParameter("@inDate", System.Data.SqlDbType.DateTime) { Value = chunkStart.Date });
+
+        var rows = new List<TransactionActivityRow>();
+
+        await using var reader = await command.ExecuteReaderAsync();
+        do
+        {
+            if (reader.FieldCount != 11)
+                continue;
+
+            while (await reader.ReadAsync())
+            {
+                rows.Add(new TransactionActivityRow(
+                    ReportDate: chunkStart.Date,
+                    DisplayArea: reader.IsDBNull(0) ? "" : reader.GetString(0),
+                    StatusType: reader.IsDBNull(1) ? "" : reader.GetString(1),
+                    TransponderCount: reader.IsDBNull(2) ? 0 : reader.GetInt32(2),
+                    TransponderIndicated: reader.IsDBNull(3) ? 0m : reader.GetDecimal(3),
+                    TransponderActual: reader.IsDBNull(4) ? 0m : reader.GetDecimal(4),
+                    PlateCount: reader.IsDBNull(5) ? 0 : reader.GetInt32(5),
+                    PlateIndicated: reader.IsDBNull(6) ? 0m : reader.GetDecimal(6),
+                    PlateActual: reader.IsDBNull(7) ? 0m : reader.GetDecimal(7),
+                    TotalCount: reader.IsDBNull(8) ? 0 : reader.GetInt32(8),
+                    TotalIndicated: reader.IsDBNull(9) ? 0m : reader.GetDecimal(9),
+                    TotalActual: reader.IsDBNull(10) ? 0m : reader.GetDecimal(10)));
+            }
+        }
+        while (await reader.NextResultAsync());
+
+        return rows;
+    }
+
+    private static long WriteTransactionActivityRows(object rowsObj, StreamWriter writer)
+    {
+        var rows = (IReadOnlyList<TransactionActivityRow>)rowsObj;
+        foreach (var row in rows)
+        {
+            object?[] fields =
+            [
+                $"{row.ReportDate:MM/dd/yyyy}",
+                row.DisplayArea,
+                row.StatusType,
+                row.TransponderCount,
+                FormatCurrency(row.TransponderIndicated),
+                FormatCurrency(row.TransponderActual),
+                row.PlateCount,
+                FormatCurrency(row.PlateIndicated),
+                FormatCurrency(row.PlateActual),
+                row.TotalCount,
+                FormatCurrency(row.TotalIndicated),
+                FormatCurrency(row.TotalActual)
             ];
 
             WriteCsvLine(writer, fields);
