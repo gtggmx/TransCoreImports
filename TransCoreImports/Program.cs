@@ -178,7 +178,7 @@ internal static class Program
         // LOADED), so it is called once per day (ChunkDays 1; ~90 s per call) and every row gets a
         // leading ReportDate column to tell the days apart. The procedure lives in the ICD database,
         // so the name is fully qualified (the connection's default database is CPC).
-        ["TransActivitySummary"] = new ImportTypeConfig(
+        ["5678_TransActivity"] = new ImportTypeConfig(
             ProcedureName: "[ICD].[IPrl].[uspr_ufm_TransactionActivitySummaryReport]",
             HeaderRow: "ReportDate,DisplayArea,StatusType,TransponderCount,TransponderIndicated,TransponderActual," +
                        "PlateCount,PlateIndicated,PlateActual,TotalCount,TotalIndicated,TotalActual",
