@@ -161,15 +161,25 @@ internal static class Program
             WriteRows: Write5625Rows,
             ChunkDays: 1),
 
-        // Raw multi-table SQL (6192_20261008.sql): violation transactions joined to the TRIP /
-        // UFM amendment tables, counted and totalled per road and category over the WHOLE
-        // requested range -- so the range goes to SQL in one call (ChunkDays well above the
-        // 31-day web limit), not weekly, or the categories would repeat once per chunk.
-        // The name here is just a display label, not a real SQL object.
-        ["6192"] = new ImportTypeConfig(
-            ProcedureName: "[raw-sql].[6192-ViolationCategories]",
+        // Raw multi-table SQL (6192_20261119_Daniel_simple.sql): violation transactions joined to the
+        // TRIP / UFM amendment and batch tables, counted and totalled per road and category over the
+        // WHOLE requested range -- so the range goes to SQL in one call (ChunkDays well above the
+        // 31-day web limit), not weekly, or the categories would repeat once per chunk. The report is
+        // "as of" the cut-off date/time (-co). Two requests of the same query: one lists every roadway
+        // (@ShowRoadways = 1), the other only the 'ALL ROADWAYS' line of each category (@ShowSummary = 1).
+        // The two types need different ProcedureName labels, otherwise they would share one fetch.
+        // The names here are just display labels, not real SQL objects.
+        ["6192_Roadways"] = new ImportTypeConfig(
+            ProcedureName: "[raw-sql].[6192-ViolationCategories-Roadways]",
             HeaderRow: "RoadWay,Category,TripSecondaryCode_Joined,TotalCount,TotalAmount",
-            Fetch: FetchViolationCategoryRowsAsync,
+            Fetch: FetchViolationRoadwaysAsync,
+            WriteRows: Write6192Rows,
+            ChunkDays: 3660),
+
+        ["6192_Summary"] = new ImportTypeConfig(
+            ProcedureName: "[raw-sql].[6192-ViolationCategories-Summary]",
+            HeaderRow: "RoadWay,Category,TripSecondaryCode_Joined,TotalCount,TotalAmount",
+            Fetch: FetchViolationSummaryAsync,
             WriteRows: Write6192Rows,
             ChunkDays: 3660),
 
@@ -235,6 +245,9 @@ internal static class Program
             Finalize: Finalize1320Rows)
     };
 
+    // -co: Eastern date/time the 6192 report is "as of" (optional; types that don't use it ignore it).
+    private static DateTime? CutOffDate;
+
     private static async Task<int> Main(string[] args)
     {
         try
@@ -250,6 +263,8 @@ internal static class Program
             Console.WriteLine($"Session ID : {sessionId}");
             Console.WriteLine($"Import type(s): {string.Join(", ", importTypeNames)}");
             Console.WriteLine($"Date range : {startDate:yyyy-MM-dd} .. {endDate:yyyy-MM-dd}");
+            if (CutOffDate is not null)
+                Console.WriteLine($"Cut-off    : {CutOffDate:yyyy-MM-dd HH:mm}");
 
             var runNow = DateTime.Now;
             var outputPaths = new Dictionary<string, string>();
@@ -1338,124 +1353,187 @@ internal static class Program
 
     private sealed record ViolationCategoryRow(string? RoadWay, string Category, string SecondaryCodes, long Count, double Amount);
 
-    // 6192_20261119_Daniel.sql (previous version saved as 6192_Pre_20261119_0320PM.sql). One CTE query:
-    // violation transactions, TRIP amendment mapping, TRIP.tblBatchDetail (IsPending), TRIP.tblReadiness
-    // (IsCutROIQueried), CCSS.tblTransactionReadinessUFM (IsReady); a transaction can count in several
-    // categories. @STDATE/@ENDDATE replace the script's DECLAREs (@ENDDATE exclusive, as in the script).
+    // 6192_20261119_Daniel_simple.sql. Staged temp tables (#tx -> #am -> #pre) so it runs in seconds per
+    // day instead of minutes: violation transactions, TRIP amendment + mapping (as known at the cut-off),
+    // TRIP.tblBatchDetail (IsPending) and ICD.dbo.tblUFMBatchDetail (transmitted flags); a transaction can
+    // count in several categories. The script's DECLAREs are SqlParameters here: @STDATE/@ENDDATE
+    // (@ENDDATE exclusive, as in the script), @CutOffDate (an Eastern date/time, @ENDDATE is capped to it),
+    // @ShowRoadways (1 = one row per roadway and category) and @ShowSummary (1 = the 'ALL ROADWAYS' row
+    // of each category).
     private const string ViolationCategorySql = """
         SET NOCOUNT ON;
 
-        WITH pre AS (                                   -- only the columns actually used
-            SELECT g.RoadWay,
-                   cttu.FullToll,
-                   amd.AmendmentTRIPMappingID,
-                   amd.TransID AS AmendTransID,                                 -- tells us an amendment row matched
-                   atm.TRIPSource, atm.TRIPSourceRule,
-                   atm.TRIPPrimaryCode, atm.TRIPSecondaryCode,
-                   bd.IsPending,
-                   rd.TransID AS ReadinessTransID,                              -- tells us a readiness row exists
-                   rd.IsCutROIQueried,
-                   ru.IsReady
-            FROM ICD.dbo.tblCoopTagTollUsage cttu WITH (NOLOCK)
-            LEFT JOIN ICD.dbo.tblAmendments amd WITH (NOLOCK)
-                   ON amd.TransID = cttu.TransID
-                  AND amd.Source  = 'TRIPAmendmentService'
-            LEFT JOIN ICD.dbo.tblAmendmentTRIPMapping atm WITH (NOLOCK)
-                   ON atm.ID = amd.AmendmentTRIPMappingID
-            LEFT JOIN ICD.TRIP.tblBatchDetail bd WITH (NOLOCK)
-                   ON bd.TransID = cttu.TransID
-            LEFT JOIN ICD.TRIP.tblReadiness rd WITH (NOLOCK)
-                   ON rd.TransID = cttu.TransID
-            LEFT JOIN ICD.CCSS.tblTransactionReadinessUFM ru WITH (NOLOCK)
-                   ON ru.UFMID = cttu.TransID                                      -- this table's key is UFMID (= TransID)
-            LEFT JOIN (VALUES (50,'SR112'),(55,'836-17'),(60,'836-57'),(65,'836-97'),
-                              (80,'SR874'),(75,'SR878'),(70,'SR924')) g(OrgID, RoadWay)
-                   ON g.OrgID = cttu.OrgID
-            WHERE cttu.TransDate >= @STDATE
-              AND cttu.TransDate <  @ENDDATE
-              AND cttu.TransType = 'VIOL'
-        ),
-        cat AS (                                        -- one row per (transaction, matching category); a row may match several
-            SELECT p.RoadWay, p.FullToll, p.TRIPSecondaryCode, c.Category, c.HasSec
-            FROM pre p
-            CROSS APPLY (VALUES
-                -- 1
-                (CASE WHEN p.TRIPSource = 'MIRREJ' AND p.TRIPSourceRule = 'REVIEW_CODE_OFF'
-                           AND p.TRIPPrimaryCode = 'Recurrent Plate-Visibility'
-                      THEN 'CLOSED - EIP disposition code 6, reason code 0100' END, 1),
-                -- 2
-                (CASE WHEN p.TRIPSource = 'MIRREJ' AND p.TRIPSourceRule = 'REVIEW_CODE_OFF'
-                           AND p.TRIPPrimaryCode = 'Camera Imaging Problem'
-                      THEN 'CLOSED - EIP disposition code 6, reason code 0300' END, 1),
-                -- 3: UFM ready flag from ICD.CCSS.tblTransactionReadinessUFM (replaces the MIRIDENT/AIPIDENT rule)
-                (CASE WHEN p.IsReady = 1
-                      THEN 'WF - UFM Pending' END, 1),
-                -- 4
-                (CASE WHEN ISNULL(p.TRIPSource,'-') = '-' AND ISNULL(p.TRIPSourceRule,'-') = '-'
-                      THEN 'WF - UH video transaction created' END, 0),
-                -- 5
-                (CASE WHEN p.TRIPSource = 'LPNLISTREJ' AND p.TRIPSourceRule = 'LPNBLKLIST'
-                      THEN 'CLOSED - EIP disposition code 7, black list' END, 0),
-                -- 6
-                (CASE WHEN p.TRIPSource = 'MIRREJ' AND p.TRIPSourceRule = 'REVIEW_CODE_OFF'
-                           AND p.TRIPPrimaryCode = 'Other' AND p.TRIPSecondaryCode = 'Emergency Vehicle'
-                      THEN 'CLOSED - EIP disposition code 6, reason code 0500' END, 0),
-                -- 7
-                (CASE WHEN p.TRIPSource = 'MIRREJ' AND p.TRIPSourceRule = 'REVIEW_CODE_OFF'
-                           AND p.TRIPPrimaryCode = 'Other' AND p.TRIPSecondaryCode = 'Other'
-                      THEN 'CLOSED - EIP disposition code 6, no answer' END, 0),
-                -- 8
-                (CASE WHEN p.AmendmentTRIPMappingID IN (2,3,4,22,23)
-                      THEN 'WF - EIP disposition code 4, answer' END, 0),
-                -- 9: transactions flagged IsPending in ICD.TRIP.tblBatchDetail
-                (CASE WHEN p.IsPending = 1
-                      THEN 'WF - Sent for image review' END, 0),
-                -- 10: has a tblReadiness row and IsCutROIQueried is NULL
-                (CASE WHEN p.ReadinessTransID IS NOT NULL AND p.IsCutROIQueried IS NULL
-                      THEN 'WF - UF video Transaction correlated with images' END, 0),
-                -- 11: simple count of transactions that have a matching TRIPAmendmentService amendment
-                (CASE WHEN p.AmendTransID IS NOT NULL
-                      THEN 'MATCH Count' END, 0)
-            ) c(Category, HasSec)
-            WHERE c.Category IS NOT NULL
-        ),
-        per_code AS (                                   -- secondary code kept only where the original listed it
-            SELECT RoadWay, Category, HasSec,
-                   CASE WHEN HasSec = 1 THEN TRIPSecondaryCode END AS Sec,
+        -- Start date and cut-off date are Eastern date/times; these are the same moments in UTC (DST-aware).
+        DECLARE @StartUTC  datetime = CAST(@STDATE     AS datetime2) AT TIME ZONE 'Eastern Standard Time' AT TIME ZONE 'UTC';
+        DECLARE @CutOffUTC datetime = CAST(@CutOffDate AS datetime2) AT TIME ZONE 'Eastern Standard Time' AT TIME ZONE 'UTC';
+
+        -- The report never looks past the cut-off date.
+        IF @ENDDATE > @CutOffDate
+            SET @ENDDATE = @CutOffDate;
+
+        DROP TABLE IF EXISTS #tx, #am, #pre;
+
+        -- 1) transactions of the period (+ road name)
+        SELECT cttu.TransID, g.RoadWay, cttu.FullToll
+        INTO   #tx
+        FROM   ICD.dbo.tblCoopTagTollUsage cttu WITH (NOLOCK)
+        LEFT JOIN (VALUES (50,'SR112'),(55,'836-17'),(60,'836-57'),(65,'836-97'),
+                          (80,'SR874'),(75,'SR878'),(70,'SR924')) g(OrgID, RoadWay)
+               ON cttu.OrgID = g.OrgID
+        WHERE  cttu.TransDate >= @STDATE
+          AND  cttu.TransDate <  @ENDDATE
+          AND  cttu.TransType = 'VIOL'
+        OPTION (RECOMPILE);
+        CREATE CLUSTERED INDEX cx ON #tx (TransID);
+
+        -- 2) TRIP amendment known at the cut-off, and its mapping
+        SELECT t.TransID, t.RoadWay, t.FullToll,
+               CASE WHEN EXISTS (SELECT 1                                   -- disposition 4: TRIP amendment with mapping ID 2,3,4,22,23 created since the start date
+                                 FROM ICD.dbo.tblAmendments a4 WITH (NOLOCK)
+                                 WHERE t.TransID = a4.TransID
+                                   AND a4.Source = 'TRIPAmendmentService'
+                                   AND a4.AmendmentTRIPMappingID IN (2, 3, 4, 22, 23)
+                                   AND a4.UTCDateCreated >= @StartUTC)
+                    THEN 1 ELSE 0 END AS Disp4Amend,
+               atm.TRIPSource, atm.TRIPSourceRule, atm.TRIPPrimaryCode, atm.TRIPSecondaryCode
+        INTO   #am
+        FROM   #tx t
+        LEFT JOIN ICD.dbo.tblAmendments amd WITH (NOLOCK)
+               ON t.TransID = amd.TransID
+              AND amd.Source = 'TRIPAmendmentService'
+              AND amd.SourceDateProcessed < @CutOffUTC          -- only amendments processed before the cut-off
+        LEFT JOIN ICD.dbo.tblAmendmentTRIPMapping atm WITH (NOLOCK)
+               ON amd.AmendmentTRIPMappingID = atm.ID;
+        CREATE CLUSTERED INDEX cx ON #am (TransID);
+
+        -- 3) TRIP batch flags and UFM batch flags (all 0/1)
+        SELECT a.RoadWay, a.FullToll, a.Disp4Amend,
+               a.TRIPSource, a.TRIPSourceRule, a.TRIPPrimaryCode, a.TRIPSecondaryCode,
+               bd.IsPending,
+               ub.TransmittedInWindow,
+               ub.SentBeforeCutoff
+        INTO   #pre
+        FROM   #am a
+        LEFT JOIN ICD.TRIP.tblBatchDetail bd WITH (NOLOCK)
+               ON a.TransID = bd.TransID
+        OUTER APPLY (SELECT ISNULL(MAX(CASE WHEN ubd.UTCDateTransmitted >= @StartUTC
+                                             AND ubd.UTCDateTransmitted <  @CutOffUTC THEN 1 END), 0) AS TransmittedInWindow,  -- batch row transmitted between start date and cut-off
+                            ISNULL(MAX(CASE WHEN ubd.UTCDateTransmitted < @CutOffUTC THEN 1 END), 0) AS SentBeforeCutoff    -- batch row transmitted before the cut-off
+                     FROM ICD.dbo.tblUFMBatchDetail ubd WITH (NOLOCK)
+                     WHERE a.TransID = ubd.UFMID) ub;
+
+        WITH sig AS (                                   -- many transactions collapse into a few distinct combinations
+            SELECT RoadWay, Disp4Amend,
+                   TRIPSource, TRIPSourceRule, TRIPPrimaryCode, TRIPSecondaryCode,
+                   IsPending, TransmittedInWindow, SentBeforeCutoff,
                    COUNT_BIG(*)  AS Cnt,
                    SUM(FullToll) AS Amt
+            FROM #pre
+            GROUP BY RoadWay, Disp4Amend,
+                     TRIPSource, TRIPSourceRule, TRIPPrimaryCode, TRIPSecondaryCode,
+                     IsPending, TransmittedInWindow, SentBeforeCutoff
+        ),
+        cat AS (                                        -- one row per (combination, matching category); a combination may match several
+            SELECT p.RoadWay, c.Category, c.Ord, c.HasSec,
+                   CASE WHEN c.HasSec = 1 THEN p.TRIPSecondaryCode END AS Sec,   -- secondary code only shown where HasSec = 1
+                   p.Cnt, p.Amt
+            FROM sig p
+            CROSS APPLY (VALUES                         -- (category when the rule matches, report order, show secondary codes)
+                (CASE WHEN ISNULL(p.TRIPSource,'-') = '-' AND ISNULL(p.TRIPSourceRule,'-') = '-'
+                      THEN 'WF - UH video transaction created (Includes No Images/Flushes)' END, 1, 0),
+
+                (CASE WHEN p.IsPending = 1
+                      THEN 'WF - Sent for image review (Sent to Qfree but not returned)' END, 2, 0),
+
+                -- TRIP amendment mapping ID 2,3,4,22,23 AND no UFM batch row transmitted between start date and cut-off
+                (CASE WHEN p.Disp4Amend = 1 AND p.TransmittedInWindow = 0
+                      THEN 'WF - EIP disposition code 4, answer (Answered from Qfree/waiting to be sent to CCSS/Goes after to WF - UFM Pending)' END, 3, 0),
+
+                (CASE WHEN p.TRIPSource = 'MIRREJ' AND p.TRIPSourceRule = 'REVIEW_CODE_OFF'
+                           AND p.TRIPPrimaryCode = 'Other' AND p.TRIPSecondaryCode = 'Other'
+                      THEN 'CLOSED - EIP disposition code 6, no answer' END, 5, 0),
+
+                (CASE WHEN p.TRIPSource = 'MIRREJ' AND p.TRIPSourceRule = 'REVIEW_CODE_OFF'
+                           AND p.TRIPPrimaryCode = 'Recurrent Plate-Visibility'
+                      THEN 'CLOSED - EIP disposition code 6, reason code 0100' END, 6, 1),
+
+                (CASE WHEN p.TRIPSource = 'MIRREJ' AND p.TRIPSourceRule = 'REVIEW_CODE_OFF'
+                           AND p.TRIPPrimaryCode = 'Camera Imaging Problem'
+                      THEN 'CLOSED - EIP disposition code 6, reason code 0300' END, 7, 1),
+
+                (CASE WHEN p.TRIPSource = 'MIRREJ' AND p.TRIPSourceRule = 'REVIEW_CODE_OFF'
+                           AND p.TRIPPrimaryCode = 'Other' AND p.TRIPSecondaryCode = 'Emergency Vehicle'
+                      THEN 'CLOSED - EIP disposition code 6, reason code 0500' END, 8, 0),
+
+                (CASE WHEN p.TRIPSource = 'LPNLISTREJ' AND p.TRIPSourceRule = 'LPNBLKLIST'
+                      THEN 'CLOSED - EIP disposition code 7, black list' END, 9, 0),
+
+                -- UFM batch row transmitted before the cut-off
+                (CASE WHEN p.SentBeforeCutoff = 1
+                      THEN 'WF - UFM Pending (Sent to CCSS)' END, 10, 0)
+            ) c(Category, Ord, HasSec)
+            WHERE c.Category IS NOT NULL
+        ),
+        per_code AS (
+            SELECT RoadWay, Category, Ord, HasSec, Sec,
+                   SUM(Cnt) AS Cnt,
+                   SUM(Amt) AS Amt
             FROM cat
-            GROUP BY RoadWay, Category, HasSec,
-                     CASE WHEN HasSec = 1 THEN TRIPSecondaryCode END
+            GROUP BY RoadWay, Category, Ord, HasSec, Sec
         )
-        SELECT RoadWay,
-               Category,
-               CASE WHEN HasSec = 1
-                    THEN STRING_AGG(Sec, ',') WITHIN GROUP (ORDER BY Sec)
-                    ELSE '' END          AS TripSecondaryCode_Joined,
-               SUM(Cnt)                  AS TotalCount,          -- bigint (COUNT_BIG)
-               CAST(SUM(Amt) AS float)   AS TotalAmount
-        FROM per_code
-        GROUP BY RoadWay, Category, HasSec
-        ORDER BY RoadWay, Category, TripSecondaryCode_Joined
+        -- Per roadway + category (only when @ShowRoadways = 1), and one 'ALL ROADWAYS' row per category (only when @ShowSummary = 1).
+        -- (UNION ALL because STRING_AGG cannot be used with GROUPING SETS / ROLLUP.)
+        SELECT RoadWay, Category, TripSecondaryCode_Joined, TotalCount, TotalAmount
+        FROM (
+            SELECT 0 AS SortFlag, RoadWay, Category, Ord,
+                   CASE WHEN HasSec = 1
+                        THEN STRING_AGG(Sec, ',') WITHIN GROUP (ORDER BY Sec)
+                        ELSE '' END AS TripSecondaryCode_Joined,
+                   SUM(Cnt) AS TotalCount,
+                   CAST(SUM(Amt) AS float) AS TotalAmount
+            FROM per_code
+            WHERE @ShowRoadways = 1
+            GROUP BY RoadWay, Category, Ord, HasSec
+
+            UNION ALL
+
+            SELECT 1, 'ALL ROADWAYS', Category, Ord, '', SUM(Cnt), CAST(SUM(Amt) AS float)
+            FROM per_code
+            WHERE @ShowSummary = 1
+            GROUP BY Category, Ord
+        ) u
+        ORDER BY SortFlag, RoadWay, Ord, TripSecondaryCode_Joined
         OPTION (RECOMPILE);
         """;
+
+    private static Task<object> FetchViolationRoadwaysAsync(
+        SqlConnection connection, SqlSettings settings, string procedureName, DateTime chunkStart, DateTime chunkEnd) =>
+        FetchViolationCategoryRowsAsync(connection, settings, chunkStart, chunkEnd, showRoadways: true, showSummary: false);
+
+    private static Task<object> FetchViolationSummaryAsync(
+        SqlConnection connection, SqlSettings settings, string procedureName, DateTime chunkStart, DateTime chunkEnd) =>
+        FetchViolationCategoryRowsAsync(connection, settings, chunkStart, chunkEnd, showRoadways: false, showSummary: true);
 
     private static async Task<object> FetchViolationCategoryRowsAsync(
         SqlConnection connection,
         SqlSettings settings,
-        string procedureName,
         DateTime chunkStart,
-        DateTime chunkEnd)
+        DateTime chunkEnd,
+        bool showRoadways,
+        bool showSummary)
     {
         await using var command = connection.CreateCommand();
         command.CommandText = ViolationCategorySql;
         // Long timeout (2 hours) as a safety margin: a big date range goes to SQL in one call.
         command.CommandTimeout = Math.Max(settings.CommandTimeoutSeconds, 7200);
 
-        command.Parameters.Add(new SqlParameter("@STDATE", System.Data.SqlDbType.Date) { Value = chunkStart.Date });
+        command.Parameters.Add(new SqlParameter("@STDATE", System.Data.SqlDbType.DateTime) { Value = chunkStart.Date });
         // The script's end date is exclusive; the program's end date is inclusive.
-        command.Parameters.Add(new SqlParameter("@ENDDATE", System.Data.SqlDbType.Date) { Value = chunkEnd.Date.AddDays(1) });
+        command.Parameters.Add(new SqlParameter("@ENDDATE", System.Data.SqlDbType.DateTime) { Value = chunkEnd.Date.AddDays(1) });
+        // Eastern date/time the report is "as of" (-co); without it, now (= no cut-off limitation).
+        command.Parameters.Add(new SqlParameter("@CutOffDate", System.Data.SqlDbType.DateTime) { Value = CutOffDate ?? DateTime.Now });
+        command.Parameters.Add(new SqlParameter("@ShowRoadways", System.Data.SqlDbType.Bit) { Value = showRoadways });
+        command.Parameters.Add(new SqlParameter("@ShowSummary", System.Data.SqlDbType.Bit) { Value = showSummary });
 
         var rows = new List<ViolationCategoryRow>();
 
@@ -1916,8 +1994,14 @@ internal static class Program
                 case "-o":
                     outputFolder = RequireValue(args, ref i, "-o");
                     break;
+                case "-co":
+                    var cutOffArg = RequireValue(args, ref i, "-co");
+                    if (!DateTime.TryParse(cutOffArg, CultureInfo.InvariantCulture, DateTimeStyles.None, out var cutOff))
+                        throw new ArgumentException($"Could not parse '{cutOffArg}' as the cut-off date/time. Use \"yyyy-MM-dd HH:mm\".");
+                    CutOffDate = cutOff;
+                    break;
                 default:
-                    throw new ArgumentException($"Unrecognized argument '{args[i]}'. Usage: -sd <date> -ed <date> | -ra, -it <importType>[,<importType>...] -o <folder>");
+                    throw new ArgumentException($"Unrecognized argument '{args[i]}'. Usage: -sd <date> -ed <date> | -ra, -it <importType>[,<importType>...] -o <folder> [-co <cut-off date/time>]");
             }
         }
 
