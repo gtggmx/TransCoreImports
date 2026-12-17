@@ -1,7 +1,6 @@
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
-using System.Text.RegularExpressions;
 using Microsoft.Data.SqlClient;
 
 namespace TransCoreImports;
@@ -53,13 +52,6 @@ internal static class Program
     // a single chunk (e.g. 1320 sums per lane across every date/hour requested).
     // When set, WriteRows only accumulates state and Finalize writes the final
     // rows once after every chunk has been processed.
-    // 4438: one row of the roll-up of [dbo].[uspr_csc_UniqueTransponderReport_Sarad_Migration].
-    // One group per (date, state, agency, revenue type); ByRoad holds the per-road
-    // count/amount, DistinctTransponders is across ALL roads of the group.
-    private sealed record TransponderGroup(
-        DateTime Date, string State, string Agency, string RevenueType,
-        SortedDictionary<string, (long Count, long Cents)> ByRoad, int DistinctTransponders);
-
     private sealed record ImportTypeConfig(
         string ProcedureName,
         string HeaderRow,
@@ -135,16 +127,15 @@ internal static class Program
             Fetch: FetchTransactionRowsAsync,
             WriteRows: Write1220Rows),
 
-        // Per-transaction OTO rows rolled up in the app: per road (SR 112/836/874/878/924),
-        // date, state, agency and revenue type -> transaction count and charged amount,
-        // plus the group totals and distinct-transponder count repeated on each road
-        // row. Header and layout match the "4438_TestFrom Susan" SSRS sample.
+        // Unique transponders per road/date/state/agency/tag type, from 4438_UniqueTransponderReport.sql.
+        // Unique-transponder counts are per date, so one day per call is exact (and keeps the
+        // per-day temp table small).
         ["4438"] = new ImportTypeConfig(
-            ProcedureName: "[dbo].[uspr_csc_UniqueTransponderReport_Sarad_Migration]",
-            HeaderRow: "Textbox778,RoadName,LaneExitDate1,State3,Agency3,RevenueType3,TransponderID2," +
-                       "Transactions,ChargedAmount,Transactions2,ChargedAmount1",
+            ProcedureName: "[raw-sql].[4438-UniqueTransponders]",
+            HeaderRow: "RoadWay,Transaction_Date,State_ID,Agency_ID,TagType,Unique_Transponders,Transactions,Total_ETCFull",
             Fetch: FetchUniqueTransponderRowsAsync,
-            WriteRows: Write4438Rows),
+            WriteRows: Write4438Rows,
+            ChunkDays: 1),
 
         // Per-transaction OTO rows (every road in one file), straight from
         // [dbo].[uspr_csc_OTOFileDetails_sql_Sarad_Migration]. Matches the legacy 5625
@@ -1097,17 +1088,86 @@ internal static class Program
         return rows.Count;
     }
 
-    // ---- 4438: [dbo].[uspr_csc_UniqueTransponderReport_Sarad_Migration], rolled up while streaming ----
+    // ---- 4438: unique transponders, raw SQL ----
 
-    private static readonly Regex RoadCodeRegex = new(@"^\s*SR\s*(\d+)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private sealed record UniqueTransponderRow(
+        string? RoadWay, DateTime TransactionDate, string? StateId, string? AgencyId, string? TagType,
+        long UniqueTransponders, long Transactions, decimal TotalEtcFull);
 
-    // "SR836EAST(at97thAve)" / "SR836West(87thAveRamp)" -> "SR 836". Anything that
-    // doesn't start with SR<digits> keeps its raw name so it shows up instead of vanishing.
-    private static string RoadGroupName(string roadName)
-    {
-        var m = RoadCodeRegex.Match(roadName);
-        return m.Success ? "SR " + m.Groups[1].Value : roadName.Trim();
-    }
+    // Straight from 4438_UniqueTransponderReport.sql. @STDATE/@ENDDATE replace the script's
+    // hard-coded dates (@ENDDATE is exclusive, as in the script).
+    private const string UniqueTransponderSql = """
+        SET NOCOUNT ON;
+
+        IF OBJECT_ID(N'tempdb..#TMP_4438', N'U') IS NOT NULL
+            DROP TABLE #TMP_4438;
+
+        SELECT [TransID]
+              ,TransDate
+              ,RoadWay
+              ,[CoopTagNumber]
+              ,TagStatusID
+              ,TagType
+              ,[Fare]
+              ,[FullToll]
+              ,[AVCClass]
+              ,[ETCFull]
+              ,[TagTitleAgency]
+        INTO #TMP_4438
+        FROM [ICD].[dbo].[tblCoopTagTollUsage] (nolock) cttu
+        LEFT JOIN (VALUES (50,'SR112'),(55,'SR836'),(60,'SR836'),(65,'SR836'),
+                          (80,'SR874'),(75,'SR878'),(70,'SR924')) g(OrgID, RoadWay)
+            ON cttu.OrgID = g.OrgID
+        WHERE
+            TransDate >= @STDATE and
+            TransDate < @ENDDATE and
+            TransType = 'ETCX'
+            and TagStatusID = 1
+
+        SELECT
+            RoadWay
+            ,CONVERT(Date,TransDate) [Transaction_Date]
+            ,SUBSTRING(t4.CoopTagNumber,1,2) State_ID
+            ,SUBSTRING(t4.CoopTagNumber,3,2) Agency_ID
+            ,t4.TagType
+            ,xx.NofuniqueTags [Unique_Transponders]
+            ,COUNT(TransID) [Transactions]
+            ,sum(ETCFull) [Total_ETCFull]
+        FROM #TMP_4438 t4
+        INNER JOIN
+        (
+            SELECT
+                CONVERT(Date,TransDate) tDate
+                ,SUBSTRING(t4.CoopTagNumber,1,2) State_ID
+                ,SUBSTRING(t4.CoopTagNumber,3,2) Agency_ID
+                ,t4.TagType
+                ,COUNT(DISTINCT CoopTagNumber) NofuniqueTags
+            FROM #TMP_4438 t4
+            GROUP BY
+                CONVERT(Date,TransDate)
+                ,SUBSTRING(t4.CoopTagNumber,1,2)
+                ,SUBSTRING(t4.CoopTagNumber,3,2)
+                ,t4.TagType
+        ) xx
+        ON
+            CONVERT(Date,TransDate) = xx.tDate
+            and SUBSTRING(t4.CoopTagNumber,1,2) = xx.State_ID
+            and SUBSTRING(t4.CoopTagNumber,3,2) = xx.Agency_ID
+            and t4.TagType = xx.TagType
+        GROUP BY
+            RoadWay
+            ,CONVERT(Date,TransDate)
+            ,SUBSTRING(t4.CoopTagNumber,1,2)
+            ,SUBSTRING(t4.CoopTagNumber,3,2)
+            ,t4.TagType
+            ,xx.NofuniqueTags
+        ORDER BY
+            CONVERT(Date,TransDate)
+            ,SUBSTRING(t4.CoopTagNumber,1,2)
+            ,SUBSTRING(t4.CoopTagNumber,3,2)
+            ,t4.TagType
+            ,RoadWay;
+        """;
 
     private static async Task<object> FetchUniqueTransponderRowsAsync(
         SqlConnection connection,
@@ -1117,123 +1177,61 @@ internal static class Program
         DateTime chunkEnd)
     {
         await using var command = connection.CreateCommand();
-        command.CommandType = System.Data.CommandType.StoredProcedure;
-        command.CommandText = procedureName;
-        command.CommandTimeout = settings.CommandTimeoutSeconds;
+        command.CommandText = UniqueTransponderSql;
+        // One day of ETCX transactions is loaded into a temp table first; allow plenty of time.
+        command.CommandTimeout = Math.Max(settings.CommandTimeoutSeconds, 3600);
 
-        command.Parameters.Add(new SqlParameter("@inStartDate", System.Data.SqlDbType.DateTime) { Value = chunkStart.Date });
-        command.Parameters.Add(new SqlParameter("@inEndDate", System.Data.SqlDbType.DateTime) { Value = chunkEnd.Date });
-        command.Parameters.Add(new SqlParameter("@inReportType", System.Data.SqlDbType.TinyInt) { Value = (byte)1 });
-        command.Parameters.Add(new SqlParameter("@inDateType", System.Data.SqlDbType.TinyInt) { Value = (byte)1 });
-        command.Parameters.Add(new SqlParameter("@inOrgID", System.Data.SqlDbType.BigInt) { Value = 0L });
+        command.Parameters.Add(new SqlParameter("@STDATE", System.Data.SqlDbType.DateTime) { Value = chunkStart.Date });
+        // The script's end date is exclusive; the program's end date is inclusive.
+        command.Parameters.Add(new SqlParameter("@ENDDATE", System.Data.SqlDbType.DateTime) { Value = chunkEnd.Date.AddDays(1) });
 
-        // A chunk is millions of raw rows, so aggregate while streaming instead of
-        // keeping them. The distinct-transponder sets are per (date,state,agency,type).
-        var groups = new Dictionary<(DateTime Date, string State, string Agency, string RevType),
-            (SortedDictionary<string, (long Count, long Cents)> ByRoad, HashSet<string> Transponders)>();
-        var unknownRoads = new HashSet<string>();
+        var rows = new List<UniqueTransponderRow>();
 
         await using var reader = await command.ExecuteReaderAsync();
         do
         {
-            var roadOrdinal = reader.GetOrdinal("RoadName");
-            var laneExitOrdinal = reader.GetOrdinal("LaneExitDate");
-            var transponderOrdinal = reader.GetOrdinal("TransponderID");
-            var agencyOrdinal = reader.GetOrdinal("Agency");
-            var stateOrdinal = reader.GetOrdinal("State");
-            var chargedOrdinal = reader.GetOrdinal("ChargedAmt");
-            var revenueTypeOrdinal = reader.GetOrdinal("RevenueType");
+            if (reader.FieldCount != 8)
+                continue;
 
             while (await reader.ReadAsync())
             {
-                // LaneExitDate is text like "07/01/2026  000000"; only the date part is used.
-                var laneExit = reader.GetString(laneExitOrdinal);
-                var date = DateTime.ParseExact(laneExit.AsSpan(0, 10), "MM/dd/yyyy", CultureInfo.InvariantCulture);
-
-                var road = RoadGroupName(reader.IsDBNull(roadOrdinal) ? "" : reader.GetString(roadOrdinal));
-                if (!road.StartsWith("SR ", StringComparison.Ordinal))
-                    unknownRoads.Add(road);
-
-                var key = (
-                    date,
-                    reader.GetString(stateOrdinal).Trim(),
-                    reader.GetString(agencyOrdinal).Trim(),
-                    reader.GetString(revenueTypeOrdinal).Trim());
-
-                if (!groups.TryGetValue(key, out var group))
-                {
-                    group = (new SortedDictionary<string, (long, long)>(StringComparer.Ordinal), new HashSet<string>());
-                    groups[key] = group;
-                }
-
-                var cents = reader.IsDBNull(chargedOrdinal)
-                    ? 0L
-                    : long.Parse(reader.GetString(chargedOrdinal).Trim(), CultureInfo.InvariantCulture);
-                group.ByRoad.TryGetValue(road, out var existing);
-                group.ByRoad[road] = (existing.Count + 1, existing.Cents + cents);
-
-                group.Transponders.Add(reader.GetString(transponderOrdinal).Trim());
+                rows.Add(new UniqueTransponderRow(
+                    RoadWay: reader.IsDBNull(0) ? null : reader.GetString(0),
+                    TransactionDate: reader.GetDateTime(1),
+                    StateId: reader.IsDBNull(2) ? null : reader.GetString(2),
+                    AgencyId: reader.IsDBNull(3) ? null : reader.GetString(3),
+                    TagType: reader.IsDBNull(4) ? null : reader.GetString(4),
+                    UniqueTransponders: reader.IsDBNull(5) ? 0L : Convert.ToInt64(reader.GetValue(5), CultureInfo.InvariantCulture),
+                    Transactions: reader.IsDBNull(6) ? 0L : Convert.ToInt64(reader.GetValue(6), CultureInfo.InvariantCulture),
+                    TotalEtcFull: reader.IsDBNull(7) ? 0m : reader.GetDecimal(7)));
             }
         }
         while (await reader.NextResultAsync());
 
-        if (unknownRoads.Count > 0)
-            Console.WriteLine($"    [4438] WARNING: road name(s) not in SR<number> form: {string.Join(" | ", unknownRoads.Select(r => r.Length == 0 ? "(blank)" : r))}");
-
-        // Every group lists every road seen in the chunk (zero-filled), like the sample does.
-        var allRoads = groups.Values.SelectMany(g => g.ByRoad.Keys).Distinct().OrderBy(r => r, StringComparer.Ordinal).ToList();
-
-        return groups
-            .OrderBy(g => g.Key.Date)
-            .ThenBy(g => g.Key.State, StringComparer.Ordinal)
-            .ThenBy(g => g.Key.Agency, StringComparer.Ordinal)
-            .ThenBy(g => g.Key.RevType, StringComparer.Ordinal)
-            .Select(g =>
-            {
-                var byRoad = new SortedDictionary<string, (long Count, long Cents)>(StringComparer.Ordinal);
-                foreach (var road in allRoads)
-                    byRoad[road] = g.Value.ByRoad.TryGetValue(road, out var v) ? v : (0, 0);
-                return new TransponderGroup(g.Key.Date, g.Key.State, g.Key.Agency, g.Key.RevType, byRoad, g.Value.Transponders.Count);
-            })
-            .ToList();
+        return rows;
     }
-
-    // "$7,644.45 " -- the trailing space is part of the SSRS currency format in the sample.
-    private static string FormatDollarsFromCents(long cents) =>
-        "$" + (cents / 100m).ToString("#,##0.00", CultureInfo.InvariantCulture) + " ";
 
     private static long Write4438Rows(object rowsObj, StreamWriter writer)
     {
-        var groups = (IReadOnlyList<TransponderGroup>)rowsObj;
-        long written = 0;
-        foreach (var group in groups)
+        var rows = (IReadOnlyList<UniqueTransponderRow>)rowsObj;
+        foreach (var row in rows)
         {
-            var totalCount = group.ByRoad.Values.Sum(v => v.Count);
-            var totalCents = group.ByRoad.Values.Sum(v => v.Cents);
+            object?[] fields =
+            [
+                row.RoadWay,
+                row.TransactionDate.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
+                row.StateId,
+                row.AgencyId,
+                row.TagType,
+                row.UniqueTransponders,
+                row.Transactions,
+                FormatCurrency(row.TotalEtcFull)
+            ];
 
-            foreach (var (road, value) in group.ByRoad)
-            {
-                object?[] fields =
-                [
-                    "Lane Date",
-                    road,
-                    group.Date.ToString("M/d/yyyy", CultureInfo.InvariantCulture),
-                    group.State,
-                    group.Agency,
-                    group.RevenueType,
-                    (long)group.DistinctTransponders,
-                    value.Count,
-                    FormatDollarsFromCents(value.Cents),
-                    totalCount,
-                    FormatDollarsFromCents(totalCents)
-                ];
-
-                WriteCsvLine(writer, fields);
-                written++;
-            }
+            WriteCsvLine(writer, fields);
         }
 
-        return written;
+        return rows.Count;
     }
 
     // ---- 5680: UFM transmit summary, raw SQL ----
@@ -1440,7 +1438,7 @@ internal static class Program
             FROM sig p
             CROSS APPLY (VALUES                         -- (category when the rule matches, report order, show secondary codes)
                 (CASE WHEN ISNULL(p.TRIPSource,'-') = '-' AND ISNULL(p.TRIPSourceRule,'-') = '-'
-                      THEN 'WF - UH video transaction created (Includes No Images/Flushes)' END, 1, 0),
+                      THEN 'WF - UH video transaction created' END, 1, 0),
 
                 (CASE WHEN p.IsPending = 1
                       THEN 'WF - Sent for image review (Sent to Qfree but not returned)' END, 2, 0),
@@ -1470,7 +1468,7 @@ internal static class Program
 
                 -- UFM batch row transmitted before the cut-off
                 (CASE WHEN p.SentBeforeCutoff = 1
-                      THEN 'WF - UFM Pending (Sent to CCSS)' END, 10, 0)
+                      THEN 'WF - UFM Pending' END, 10, 0)
             ) c(Category, Ord, HasSec)
             WHERE c.Category IS NOT NULL
         ),
