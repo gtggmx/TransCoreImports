@@ -1386,13 +1386,12 @@ internal static class Program
 
         -- 2) TRIP amendment known at the cut-off, and its mapping
         SELECT t.TransID, t.RoadWay, t.FullToll,
-               CASE WHEN EXISTS (SELECT 1                                   -- disposition 4: TRIP amendment with mapping ID 2,3,4,22,23 created between the start date and the cut-off
+               CASE WHEN EXISTS (SELECT 1                                   -- disposition 4: TRIP amendment with mapping ID 2,3,4,22,23 created since the start date
                                  FROM ICD.dbo.tblAmendments a4 WITH (NOLOCK)
                                  WHERE t.TransID = a4.TransID
                                    AND a4.Source = 'TRIPAmendmentService'
                                    AND a4.AmendmentTRIPMappingID IN (2, 3, 4, 22, 23)
-                                   AND a4.UTCDateCreated >= @StartUTC
-                                   AND a4.UTCDateCreated <  @CutOffUTC)
+                                   AND a4.UTCDateCreated >= @StartUTC)
                     THEN 1 ELSE 0 END AS Disp4Amend,
                atm.TRIPSource, atm.TRIPSourceRule, atm.TRIPPrimaryCode, atm.TRIPSecondaryCode
         INTO   #am
@@ -1400,7 +1399,7 @@ internal static class Program
         LEFT JOIN ICD.dbo.tblAmendments amd WITH (NOLOCK)
                ON t.TransID = amd.TransID
               AND amd.Source = 'TRIPAmendmentService'
-              AND amd.UTCDateCreated < @CutOffUTC               -- only amendments created before the cut-off
+              AND amd.SourceDateProcessed < @CutOffUTC          -- only amendments processed before the cut-off
         LEFT JOIN ICD.dbo.tblAmendmentTRIPMapping atm WITH (NOLOCK)
                ON amd.AmendmentTRIPMappingID = atm.ID;
         CREATE CLUSTERED INDEX cx ON #am (TransID);
