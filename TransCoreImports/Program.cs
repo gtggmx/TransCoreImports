@@ -202,8 +202,8 @@ internal static class Program
 
         // Raw SQL (5678 export, SQL_TEST/5678_export.sql): one summary row with ETCX and VIOL
         // transaction counts and indicated revenue for the requested Eastern-time window
-        // (successfully transmitted records). The whole range is one aggregate, so it goes to SQL in
-        // one call and yields one row. The name here is just a display label, not a real SQL object.
+        // (successful records, by the date the batch-detail row was created). The whole range
+        // is one aggregate, so it goes to SQL in one call and yields one row. The name here is just a display label, not a real SQL object.
         ["5678"] = new ImportTypeConfig(
             ProcedureName: "[raw-sql].[5678-Export]",
             HeaderRow: "Total_UFMID_ETCX_Count,Total_IndicatedRevenueOrig_ETCX,Total_UFMID_VIOL_Count,Total_IndicatedRevenueOrig_VIOL",
@@ -927,8 +927,8 @@ internal static class Program
         FROM [ICD].[dbo].[tblUFMBatchDetail] ubd WITH (NOLOCK)
         INNER JOIN [ICD].[dbo].[tblCoopTagTollUsage] trv WITH (NOLOCK) ON ubd.UFMID = trv.TransID
         LEFT OUTER JOIN [ICD].[dbo].[tblUFMRecord] ur WITH (NOLOCK) ON ubd.UFMID = ur.UFMID
-        WHERE ubd.UTCDateTransmitted >= @STDate_UTC
-          AND ubd.UTCDateTransmitted <  @ENDDate_UTC
+        WHERE ubd.UTCDateCreated >= @STDate_UTC
+          AND ubd.UTCDateCreated <  @ENDDate_UTC
           AND ubd.DispCode = 'SUC'
           AND trv.TransType IN ('VIOL', 'ETCX')
         OPTION (RECOMPILE);   -- lets the optimizer see the date variables (without it the plan is far slower)
@@ -1386,12 +1386,13 @@ internal static class Program
 
         -- 2) TRIP amendment known at the cut-off, and its mapping
         SELECT t.TransID, t.RoadWay, t.FullToll,
-               CASE WHEN EXISTS (SELECT 1                                   -- disposition 4: TRIP amendment with mapping ID 2,3,4,22,23 created since the start date
+               CASE WHEN EXISTS (SELECT 1                                   -- disposition 4: TRIP amendment with mapping ID 2,3,4,22,23 created between the start date and the cut-off
                                  FROM ICD.dbo.tblAmendments a4 WITH (NOLOCK)
                                  WHERE t.TransID = a4.TransID
                                    AND a4.Source = 'TRIPAmendmentService'
                                    AND a4.AmendmentTRIPMappingID IN (2, 3, 4, 22, 23)
-                                   AND a4.UTCDateCreated >= @StartUTC)
+                                   AND a4.UTCDateCreated >= @StartUTC
+                                   AND a4.UTCDateCreated <  @CutOffUTC)
                     THEN 1 ELSE 0 END AS Disp4Amend,
                atm.TRIPSource, atm.TRIPSourceRule, atm.TRIPPrimaryCode, atm.TRIPSecondaryCode
         INTO   #am
@@ -1399,7 +1400,7 @@ internal static class Program
         LEFT JOIN ICD.dbo.tblAmendments amd WITH (NOLOCK)
                ON t.TransID = amd.TransID
               AND amd.Source = 'TRIPAmendmentService'
-              AND amd.SourceDateProcessed < @CutOffUTC          -- only amendments processed before the cut-off
+              AND amd.UTCDateCreated < @CutOffUTC               -- only amendments created before the cut-off
         LEFT JOIN ICD.dbo.tblAmendmentTRIPMapping atm WITH (NOLOCK)
                ON amd.AmendmentTRIPMappingID = atm.ID;
         CREATE CLUSTERED INDEX cx ON #am (TransID);
